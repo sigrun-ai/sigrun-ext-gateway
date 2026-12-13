@@ -57,6 +57,20 @@ describe("createGateway (the factory)", () => {
 		expect(typeof result.gateway?.health).toBe("function");
 	});
 
+	// The fake host must satisfy the whole host contract, or the release's
+	// typecheck step fails after every test has passed. Core 0.23.0 (the
+	// tool-output spill) added `spillHints`; the gateway sets no hints, so the
+	// member records like every other member the gateway never calls.
+	test("spillHints records set and reads nothing back", async () => {
+		const host = await fakeHost();
+		const calls = host.calls.length;
+
+		host.spillHints.set("gateway", "a hint");
+
+		expect(host.calls.slice(calls)).toEqual([{ method: "spillHints.set", args: ["gateway", "a hint"] }]);
+		expect(host.spillHints.get("gateway")).toBeUndefined();
+	});
+
 	test("the factory declares the host parameter (arity 1 — the host rule)", () => {
 		// A length-0 factory with a defaulted first parameter would consume
 		// the host as that default; the loader only passes the host when
