@@ -310,6 +310,15 @@ export async function createFakeHost(
 			isJobRun: async () => false,
 			activeRun: async () => undefined,
 		},
+		// Core 0.23.0 member the gateway never calls: the tool-output spill's
+		// hint table. The gateway sets no hints, so `set` records and is
+		// forgotten, and `get` is undefined.
+		spillHints: {
+			get: () => undefined,
+			set: (tool: string, text: string) => {
+				record("spillHints.set", tool, text);
+			},
+		},
 		notify: async (input: Parameters<SigrunHost["notify"]>[0]) => {
 			record("notify", input);
 		},
