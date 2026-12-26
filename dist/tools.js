@@ -3,7 +3,7 @@
  * error results, never exceptions. Sends persist to the delivery ledger
  * before waiting for a receipt, so a timeout leaves honest queued work.
  */
-import { Type } from "typebox";
+import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import { defineTool, } from "@earendil-works/pi-durable";
 import { resolveTargets } from "./jobs.js";
 export const RECEIPT_WAIT_MS = 30_000;
@@ -13,13 +13,13 @@ export function createGatewayTools(deps) {
     const sendMessage = defineTool({
         name: "send_message",
         description: "Send a message to one of the acting user's linked chats. `to` is a channel or channel:chatId; files are workspace paths.",
-        parameters: Type.Object({
-            to: Type.String({ description: "Target channel or channel:chatId" }),
-            text: Type.String({ description: "Message text" }),
-            files: Type.Optional(Type.Array(Type.String(), {
+        parameters: obj({
+            to: str({ description: "Target channel or channel:chatId" }),
+            text: str({ description: "Message text" }),
+            files: opt(arr(str(), {
                 description: "Workspace paths of files to attach",
             })),
-        }),
+        }, { open: true }),
         async execute(args, api, context) {
             try {
                 const owner = await deps.host.identity.actingUser(api.conversationId);
@@ -100,7 +100,7 @@ export function createGatewayTools(deps) {
     const listChats = defineTool({
         name: "list_chats",
         description: "List chats the acting user may target with send_message.",
-        parameters: Type.Object({}),
+        parameters: obj({}, { open: true }),
         async execute(_args, api) {
             try {
                 const owner = await deps.host.identity.actingUser(api.conversationId);

@@ -108,6 +108,25 @@ const channel = {
 	"x-sigrun-summary": ["enabled", "dm", "busy"],
 } as const;
 
+/**
+ * The `x-sigrun-*` keywords are sigrun's own settings contract: the settings
+ * form reads them, and pi-schema's `Annotations` type names none of them.
+ * Merging them into that interface widens what every builder accepts, so the
+ * schema below reads exactly as its JSON does — no cast, and `Static<...>`
+ * keeps describing the settings object.
+ */
+declare module "@earendil-works/pi-schema" {
+	interface Annotations<T = unknown> {
+		"x-sigrun-apply"?: "live" | "restart";
+		"x-sigrun-summary"?: readonly string[];
+		"x-sigrun-key"?: string;
+		"x-sigrun-env"?: string;
+		"x-sigrun-overridable"?: boolean;
+		"x-sigrun-model"?: string;
+		"x-sigrun-inherit"?: boolean;
+	}
+}
+
 export const GATEWAY_SETTINGS_JSON_SCHEMA = {
 	type: "object",
 	properties: {
