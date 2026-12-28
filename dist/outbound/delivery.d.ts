@@ -25,6 +25,17 @@ import type { Ledger, LedgerEntry } from "../state/ledger.js";
 import type { BindingStore } from "../state/bindings.js";
 import { type EngineLog } from "../log.js";
 /** The worker's injectable dependencies. */
+/** How one ledger entry ended, for a caller waiting on it. */
+export type DeliveryOutcome = {
+    readonly kind: "delivered";
+    readonly messageIds: readonly string[];
+} | {
+    readonly kind: "failed";
+}
+/** Withdrawn before a send (a settled interaction, a cancellation). */
+ | {
+    readonly kind: "cancelled";
+};
 export interface DeliveryDeps {
     readonly bindings: BindingStore;
     /** The send bound (a hung adapter call never wedges the queue). */
@@ -44,6 +55,16 @@ export interface DeliveryDeps {
         failed(): void;
         cancelled?(): void;
     };
+    /**
+     * Every entry that reaches a terminal state, with the outcome.
+     *
+     * A caller that must not return before the platform has the message (the
+     * `send_message` tool) waits on THIS instead of re-reading the ledger on a
+     * timer: the worker is the only writer of a terminal state, so this callback
+     * is the moment the answer exists. A poll could only ever rediscover what
+     * this call already knows.
+     */
+    readonly onSettled?: (entryId: string, outcome: DeliveryOutcome) => void;
     /** Persist a delivered interaction prompt's platform refs for edits/replies. */
     readonly onInteractionReceipt?: (entry: LedgerEntry, receipt: {
         readonly messageIds: readonly string[];
@@ -72,6 +93,16 @@ export declare class DeliveryWorker {
     /** Start the loop if idle (the enqueue-side poke). A no-op while a
      *  drain owns the queue (the drain IS the loop until it resolves). */
     kick(): void;
+    /**
+     * Whether the worker is doing anything right now: a send is in flight or
+     * the loop is running. A caller that must not race the queue (the engine's
+     * shutdown wait, and a test driving a virtual clock) waits on this rather
+     * than guessing how long a send takes.
+     *
+     * `false` describes THIS INSTANT only: a pending retry timer with no loop
+     * running reads idle, which is correct — nothing is executing.
+     */
+    get active(): boolean;
     /**
      * Send until the ledger's channel queue is empty or `deadlineMs`
      * (absolute clock ms) passes. The drain TAKES OWNERSHIP of the

@@ -114,6 +114,32 @@ export function createEngine(host, deps = {}) {
     // One delivery worker per supervised channel, keyed channel id
     // (built at start — a worker owns its channel's timers).
     const workers = new Map();
+    /**
+     * Tools waiting on one entry's terminal outcome, keyed by ledger id. The
+     * delivery worker resolves these from `onSettled` — the only moment the
+     * answer exists — instead of a tool re-reading the ledger on a timer.
+     */
+    const receiptWaiters = new Map();
+    const awaitReceipt = async (entryId, waitMs, signal) => {
+        if (signal.aborted)
+            return undefined;
+        return await new Promise((resolve) => {
+            let done = false;
+            const finish = (outcome) => {
+                if (done)
+                    return;
+                done = true;
+                receiptWaiters.delete(entryId);
+                clearTimeout(timer);
+                signal.removeEventListener("abort", onAbort);
+                resolve(outcome);
+            };
+            const timer = setTimeout(() => finish(undefined), waitMs);
+            const onAbort = () => finish(undefined);
+            signal.addEventListener("abort", onAbort, { once: true });
+            receiptWaiters.set(entryId, finish);
+        });
+    };
     // The ONE binding store: every pipeline (threaded through
     // PipelineDeps.bindings), the settled fan-out and the delivery
     // workers share THIS instance — JsonFile's write serialization is
@@ -346,6 +372,7 @@ export function createEngine(host, deps = {}) {
             readConfig: () => readConfig(host),
             log,
             kick: kickWorkers,
+            awaitReceipt,
             ...(deps.toolReceiptWaitMs === undefined
                 ? {}
                 : { receiptWaitMs: deps.toolReceiptWaitMs }),
@@ -509,6 +536,10 @@ export function createEngine(host, deps = {}) {
                     counts: {
                         delivered: () => supervisor.countDelivered(),
                         failed: () => supervisor.countFailed(),
+                    },
+                    // The tool's wait, resolved by the worker that settles the entry.
+                    onSettled: (entryId, outcome) => {
+                        receiptWaiters.get(entryId)?.(outcome);
                     },
                     resolveFiles: (entry) => ledger.resolveFiles(host, entry),
                     onInteractionReceipt: async (entry, receipt) => {

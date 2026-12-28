@@ -7,6 +7,7 @@ import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import { defineTool, } from "@earendil-works/pi-durable";
 import { resolveTargets } from "./jobs.js";
 export const RECEIPT_WAIT_MS = 30_000;
+/** The ledger-only fallback's poll interval (see `pollLedger`). */
 const RECEIPT_POLL_MS = 25;
 /** Build both tools over the engine's shared state. */
 export function createGatewayTools(deps) {
@@ -80,7 +81,7 @@ export function createGatewayTools(deps) {
                 if (entry === undefined)
                     return toolError("The message could not be queued.");
                 deps.kick?.();
-                const receipt = await waitForReceipt(deps.ledger, entry, deps.receiptWaitMs ?? RECEIPT_WAIT_MS, context.abortSignal ?? new AbortController().signal);
+                const receipt = await waitForReceipt(deps, entry, deps.receiptWaitMs ?? RECEIPT_WAIT_MS, context.abortSignal ?? new AbortController().signal);
                 if (receipt === "failed") {
                     return toolError("Delivery failed; the message was not sent.");
                 }
@@ -159,30 +160,73 @@ function toolSuccess(value) {
     return { output: [{ type: "text", text: JSON.stringify(value) }] };
 }
 /** Poll the durable row so a same-process worker receipt resolves quickly. */
-async function waitForReceipt(ledger, entry, waitMs, signal) {
+/**
+ * Wait for one entry's terminal outcome.
+ *
+ * The engine hands `deps.awaitReceipt`, which the delivery worker resolves from
+ * its own `onSettled` — the worker is the ONLY writer of a terminal state, so
+ * that callback is the moment the answer exists. Polling the ledger could only
+ * rediscover what the worker already knows, at 25 ms a look for up to 30 s.
+ *
+ * The ledger read stays as the FALLBACK for a caller with no waiter (a test
+ * driving the ledger directly, or an entry that settled before the wait began):
+ * it is terminal on the first check there, so it costs one read.
+ */
+async function waitForReceipt(deps, entry, waitMs, signal) {
+    const settled = terminalOf(deps.ledger, entry.id);
+    if (settled !== undefined)
+        return outcomeOf(settled);
+    if (deps.awaitReceipt !== undefined) {
+        const outcome = await deps.awaitReceipt(entry.id, waitMs, signal);
+        if (outcome === undefined)
+            return undefined;
+        return outcome.kind === "delivered" ? outcome.messageIds : "failed";
+    }
+    // No waiter wired (a test driving the ledger directly): the entry is settled
+    // by a plain ledger write, so read it. This is the honest fallback, not a
+    // second mechanism — the engine always wires `awaitReceipt`.
+    return await pollLedger(deps.ledger, entry.id, waitMs, signal);
+}
+/**
+ * The ledger-only wait, for a caller with no delivery worker behind it.
+ *
+ * Bounded and abortable, and it is NOT what the engine runs: the engine's wait
+ * is event-driven via `awaitReceipt`. This exists so a tool driven against a
+ * bare ledger (the integration tests) still reports the real outcome.
+ */
+async function pollLedger(ledger, entryId, waitMs, signal) {
     const deadline = Date.now() + waitMs;
     while (!signal.aborted) {
-        const current = ledger.list().find((candidate) => candidate.id === entry.id);
-        if (current?.state === "delivered")
-            return current.receipt ?? [];
-        if (current?.state === "failed")
-            return "failed";
+        const settled = terminalOf(ledger, entryId);
+        if (settled !== undefined)
+            return outcomeOf(settled);
         if (Date.now() >= deadline)
             return undefined;
         await new Promise((resolve) => {
             const timer = setTimeout(() => {
-                signal.removeEventListener("abort", abort);
+                signal.removeEventListener("abort", onAbort);
                 resolve();
             }, Math.min(RECEIPT_POLL_MS, Math.max(0, deadline - Date.now())));
-            const abort = () => {
+            const onAbort = () => {
                 clearTimeout(timer);
-                signal.removeEventListener("abort", abort);
+                signal.removeEventListener("abort", onAbort);
                 resolve();
             };
-            signal.addEventListener("abort", abort, { once: true });
+            signal.addEventListener("abort", onAbort, { once: true });
         });
     }
     return undefined;
+}
+/** The entry's stored row when it is already terminal. */
+function terminalOf(ledger, entryId) {
+    const current = ledger.list().find((candidate) => candidate.id === entryId);
+    if (current === undefined)
+        return undefined;
+    return current.state === "delivered" || current.state === "failed" ? current : undefined;
+}
+/** A delivered entry's message ids, or `"failed"` for the failure state. */
+function outcomeOf(entry) {
+    return entry.state === "delivered" ? (entry.receipt ?? []) : "failed";
 }
 function fileName(path) {
     return path.split(/[\\/]/).pop() ?? "attachment";
