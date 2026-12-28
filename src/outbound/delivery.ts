@@ -27,6 +27,13 @@ import type { BindingStore } from "../state/bindings.js";
 import { hashId, type EngineLog } from "../log.js";
 
 /** The worker's injectable dependencies. */
+/** How one ledger entry ended, for a caller waiting on it. */
+export type DeliveryOutcome =
+	| { readonly kind: "delivered"; readonly messageIds: readonly string[] }
+	| { readonly kind: "failed" }
+	/** Withdrawn before a send (a settled interaction, a cancellation). */
+	| { readonly kind: "cancelled" };
+
 export interface DeliveryDeps {
 	readonly bindings: BindingStore;
 	/** The send bound (a hung adapter call never wedges the queue). */
@@ -42,6 +49,16 @@ export interface DeliveryDeps {
 	readonly resolveFiles?: (entry: LedgerEntry) => Promise<OutboundMessage["files"]>;
 	/** Terminal delivery outcomes for the channel's status counters. */
 	readonly counts?: { delivered(): void; failed(): void; cancelled?(): void };
+	/**
+	 * Every entry that reaches a terminal state, with the outcome.
+	 *
+	 * A caller that must not return before the platform has the message (the
+	 * `send_message` tool) waits on THIS instead of re-reading the ledger on a
+	 * timer: the worker is the only writer of a terminal state, so this callback
+	 * is the moment the answer exists. A poll could only ever rediscover what
+	 * this call already knows.
+	 */
+	readonly onSettled?: (entryId: string, outcome: DeliveryOutcome) => void;
 	/** Persist a delivered interaction prompt's platform refs for edits/replies. */
 	readonly onInteractionReceipt?: (
 		entry: LedgerEntry,
@@ -221,6 +238,7 @@ export class DeliveryWorker {
 				await this.deps.onInteractionReceipt?.(entry, receipt);
 			}
 			this.deps.counts?.delivered();
+			this.deps.onSettled?.(entry.id, { kind: "delivered", messageIds: receipt.messageIds });
 			return true;
 		} catch (error) {
 			return await this.onSendError(entry, error);
@@ -334,7 +352,10 @@ export class DeliveryWorker {
 			this.deps.log.debug(
 				`delivery: chat gone for "${entry.channel}:${entry.chat.chatId}" — binding marked dead`,
 			);
-			if (await this.markLedger(entry.id, "failed")) this.deps.counts?.failed();
+			if (await this.markLedger(entry.id, "failed")) {
+				this.deps.counts?.failed();
+				this.deps.onSettled?.(entry.id, { kind: "failed" });
+			}
 			return true;
 		}
 		if (kind === "permanent") {
@@ -348,7 +369,10 @@ export class DeliveryWorker {
 			this.deps.log.debug(
 				`delivery: permanent failure ("${entry.kind}" to "${entry.chat.chatId}")${fileDetail}`,
 			);
-			if (await this.markLedger(entry.id, "failed")) this.deps.counts?.failed();
+			if (await this.markLedger(entry.id, "failed")) {
+				this.deps.counts?.failed();
+				this.deps.onSettled?.(entry.id, { kind: "failed" });
+			}
 			return true;
 		}
 		// Transient: the retry ladder. attempts was already incremented by
@@ -362,7 +386,10 @@ export class DeliveryWorker {
 			this.deps.log.debug(
 				`delivery: retries exhausted ("${entry.kind}" to "${entry.chat.chatId}"): ${detail}`,
 			);
-			if (await this.markLedger(entry.id, "failed")) this.deps.counts?.failed();
+			if (await this.markLedger(entry.id, "failed")) {
+				this.deps.counts?.failed();
+				this.deps.onSettled?.(entry.id, { kind: "failed" });
+			}
 			return true;
 		}
 		const delay = this.deps.delays[retriesUsed] ?? 0;

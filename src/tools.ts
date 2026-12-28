@@ -19,9 +19,11 @@ import type { IdentityStore } from "./state/identities.js";
 import type { Ledger, LedgerEntry } from "./state/ledger.js";
 import { resolveTargets } from "./jobs.js";
 import type { GatewayConfig } from "./config.js";
+import type { DeliveryOutcome } from "./outbound/delivery.js";
 import type { EngineLog } from "./log.js";
 
 export const RECEIPT_WAIT_MS = 30_000;
+/** The ledger-only fallback's poll interval (see `pollLedger`). */
 const RECEIPT_POLL_MS = 25;
 
 export interface ToolDeps {
@@ -35,6 +37,22 @@ export interface ToolDeps {
 	/** Poke the channel's worker after enqueueing. */
 	readonly kick?: () => void;
 	readonly receiptWaitMs?: number;
+	/**
+	 * Wait for one entry's terminal outcome.
+	 *
+	 * The engine wires this to the delivery worker's `onSettled` callback, so the
+	 * tool is woken by the event that actually settles the entry instead of
+	 * re-reading the ledger on a timer. Returns `undefined` when the wait timed
+	 * out (the entry is still queued: still honest to report as queued).
+	 *
+	 * Absent in tests that drive the ledger directly; `waitForReceipt` then falls
+	 * back to the ledger, which is already terminal by then.
+	 */
+	readonly awaitReceipt?: (
+		entryId: string,
+		waitMs: number,
+		signal: AbortSignal,
+	) => Promise<DeliveryOutcome | undefined>;
 }
 
 /** Build both tools over the engine's shared state. */
@@ -115,7 +133,7 @@ export function createGatewayTools(deps: ToolDeps): readonly ToolRegistration[] 
 				if (entry === undefined) return toolError("The message could not be queued.");
 				deps.kick?.();
 				const receipt = await waitForReceipt(
-					deps.ledger,
+					deps,
 					entry,
 					deps.receiptWaitMs ?? RECEIPT_WAIT_MS,
 					context.abortSignal ?? new AbortController().signal,
@@ -196,32 +214,81 @@ function toolSuccess(value: Record<string, unknown>): ToolExecutionResult {
 }
 
 /** Poll the durable row so a same-process worker receipt resolves quickly. */
+/**
+ * Wait for one entry's terminal outcome.
+ *
+ * The engine hands `deps.awaitReceipt`, which the delivery worker resolves from
+ * its own `onSettled` — the worker is the ONLY writer of a terminal state, so
+ * that callback is the moment the answer exists. Polling the ledger could only
+ * rediscover what the worker already knows, at 25 ms a look for up to 30 s.
+ *
+ * The ledger read stays as the FALLBACK for a caller with no waiter (a test
+ * driving the ledger directly, or an entry that settled before the wait began):
+ * it is terminal on the first check there, so it costs one read.
+ */
 async function waitForReceipt(
-	ledger: Ledger,
+	deps: ToolDeps,
 	entry: LedgerEntry,
+	waitMs: number,
+	signal: AbortSignal,
+): Promise<readonly string[] | "failed" | undefined> {
+	const settled = terminalOf(deps.ledger, entry.id);
+	if (settled !== undefined) return outcomeOf(settled);
+	if (deps.awaitReceipt !== undefined) {
+		const outcome = await deps.awaitReceipt(entry.id, waitMs, signal);
+		if (outcome === undefined) return undefined;
+		return outcome.kind === "delivered" ? outcome.messageIds : "failed";
+	}
+	// No waiter wired (a test driving the ledger directly): the entry is settled
+	// by a plain ledger write, so read it. This is the honest fallback, not a
+	// second mechanism — the engine always wires `awaitReceipt`.
+	return await pollLedger(deps.ledger, entry.id, waitMs, signal);
+}
+
+/**
+ * The ledger-only wait, for a caller with no delivery worker behind it.
+ *
+ * Bounded and abortable, and it is NOT what the engine runs: the engine's wait
+ * is event-driven via `awaitReceipt`. This exists so a tool driven against a
+ * bare ledger (the integration tests) still reports the real outcome.
+ */
+async function pollLedger(
+	ledger: Ledger,
+	entryId: string,
 	waitMs: number,
 	signal: AbortSignal,
 ): Promise<readonly string[] | "failed" | undefined> {
 	const deadline = Date.now() + waitMs;
 	while (!signal.aborted) {
-		const current = ledger.list().find((candidate) => candidate.id === entry.id);
-		if (current?.state === "delivered") return current.receipt ?? [];
-		if (current?.state === "failed") return "failed";
+		const settled = terminalOf(ledger, entryId);
+		if (settled !== undefined) return outcomeOf(settled);
 		if (Date.now() >= deadline) return undefined;
 		await new Promise<void>((resolve) => {
 			const timer = setTimeout(() => {
-				signal.removeEventListener("abort", abort);
+				signal.removeEventListener("abort", onAbort);
 				resolve();
 			}, Math.min(RECEIPT_POLL_MS, Math.max(0, deadline - Date.now())));
-			const abort = (): void => {
+			const onAbort = (): void => {
 				clearTimeout(timer);
-				signal.removeEventListener("abort", abort);
+				signal.removeEventListener("abort", onAbort);
 				resolve();
 			};
-			signal.addEventListener("abort", abort, { once: true });
+			signal.addEventListener("abort", onAbort, { once: true });
 		});
 	}
 	return undefined;
+}
+
+/** The entry's stored row when it is already terminal. */
+function terminalOf(ledger: Ledger, entryId: string): LedgerEntry | undefined {
+	const current = ledger.list().find((candidate) => candidate.id === entryId);
+	if (current === undefined) return undefined;
+	return current.state === "delivered" || current.state === "failed" ? current : undefined;
+}
+
+/** A delivered entry's message ids, or `"failed"` for the failure state. */
+function outcomeOf(entry: LedgerEntry): readonly string[] | "failed" {
+	return entry.state === "delivered" ? (entry.receipt ?? []) : "failed";
 }
 
 function fileName(path: string): string {

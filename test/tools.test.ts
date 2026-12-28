@@ -50,7 +50,17 @@ function channel(media: readonly ("image" | "audio" | "video" | "document")[] = 
 	};
 }
 
-async function rig(media?: readonly ("image" | "audio" | "video" | "document")[]) {
+async function rig(
+	media?: readonly ("image" | "audio" | "video" | "document")[],
+	options: {
+		/** Wire the engine's event-driven wait (what production runs). */
+		readonly awaitReceipt?: (
+			entryId: string,
+			waitMs: number,
+			signal: AbortSignal,
+		) => Promise<{ kind: "delivered"; messageIds: readonly string[] } | { kind: "failed" } | { kind: "cancelled" } | undefined>;
+	} = {},
+) {
 	const dir = await mkdtemp(join(tmpdir(), "sigrun-gw-tools-"));
 	cleanups.push(() => rm(dir, { recursive: true, force: true }));
 	const host: FakeHost = await createFakeHost({
@@ -72,6 +82,7 @@ async function rig(media?: readonly ("image" | "audio" | "video" | "document")[]
 		readConfig: async () => (await import("../src/config.js")).readConfig(host),
 		log: LOG,
 		receiptWaitMs: 20,
+		...(options.awaitReceipt === undefined ? {} : { awaitReceipt: options.awaitReceipt }),
 	});
 	const api = { conversationId, callId: "tool-call-1" } as ToolExecutionApi;
 	const call = async (name: string, args: Record<string, unknown>): Promise<ToolExecutionResult> => {
@@ -176,6 +187,29 @@ describe("send_message", () => {
 		const result = await pending;
 		expect(result.isError).toBe(true);
 		expect(output(result)).toBe("Delivery failed; the message was not sent.");
+	});
+
+	test("the engine's event-driven wait answers without the ledger ever being terminal", async () => {
+		// The delivery worker resolves this from `onSettled`; the ledger is never
+		// touched. If the tool still polled, it would time out as "queued".
+		let resolved = false;
+		const { call, output, ledger } = await rig(undefined, {
+			awaitReceipt: async () => {
+				resolved = true;
+				return { kind: "delivered", messageIds: ["loop-7"] };
+			},
+		});
+		const result = await call("send_message", { to: "loop", text: "hi" });
+		expect(resolved).toBe(true);
+		expect(output(result)).toContain("loop-7");
+		// The ledger row is still non-terminal: the answer came from the event.
+		expect(ledger.list().every((row) => row.state !== "delivered")).toBe(true);
+	});
+
+	test("the event-driven wait reports a queued result on timeout, not a failure", async () => {
+		const { call } = await rig(undefined, { awaitReceipt: async () => undefined });
+		const result = await call("send_message", { to: "loop", text: "hi" });
+		expect(result.isError).toBeUndefined();
 	});
 
 	test("a user with no linked chats gets an explanatory refusal", async () => {

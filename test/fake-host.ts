@@ -322,6 +322,18 @@ export async function createFakeHost(
 		notify: async (input: Parameters<SigrunHost["notify"]>[0]) => {
 			record("notify", input);
 		},
+		// The gateway never parks a call, so the signal seam is unused here: a
+		// delivery is woken by the engine's own `onSettled`, in this process.
+		signals: {
+			deliver: async () => {
+				throw new Error("gateway tests: no parked tool delivers a signal");
+			},
+			interactionKey: (callId: string) => ({
+				signal: "sigrun.interaction.settled",
+				key: callId,
+			}),
+			wake: async () => ({ woken: false }),
+		},
 		// Core 0.8.0 members the gateway never calls: the notices surface
 		// records and answers emptily (same posture as jobs/notify above).
 		notices: {
