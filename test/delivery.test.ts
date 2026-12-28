@@ -103,13 +103,36 @@ function fakeChannel(over: Partial<ChannelContribution> = {}): FakeChannel {
 	return adapter;
 }
 
+/**
+ * The settle loop's cap. Generous on purpose: it exists so a genuine hang
+ * fails as a test timeout rather than spinning forever. It is NOT a budget
+ * the real fs writes must fit inside — that assumption is what made this
+ * flaky. {@link SETTLE_QUIET_MS} is the actual criterion.
+ */
+const SETTLE_MAX_HOPS = 5_000;
+
+/**
+ * How long the timer set must stay unchanged before a settle is considered
+ * complete. A queued `JsonFile.update` is a real read + write; on a loaded
+ * runner that can take tens of milliseconds, and a shorter grace would
+ * declare quiescence while it is still in flight.
+ */
+const SETTLE_QUIET_MS = 25;
+
 /** The virtual clock: tests step time, timers fire in order. */
 function virtualClock(): {
 	now(): number;
 	advance(ms: number): Promise<void>;
 	setTimer(fn: () => void, ms: number): () => void;
+	/**
+	 * The predicate a settle waits on: true when the delivery worker holds no
+	 * in-flight loop and no in-flight send. Wired once the rig has built the
+	 * worker; absent, a settle falls back to timer-set stability alone.
+	 */
+	setIdle(predicate: () => boolean): void;
 } {
 	let current = 0;
+	let idle: (() => boolean) | undefined;
 	const timers: { readonly at: number; fire(): void }[] = [];
 	const setTimer = (fn: () => void, ms: number): (() => void) => {
 		const timer = { at: current + ms, fire: fn };
@@ -119,15 +142,47 @@ function virtualClock(): {
 			if (index !== -1) timers.splice(index, 1);
 		};
 	};
-	// The ledger's marks ride REAL fs writes (JsonFile's atomic staging):
-	// a settle is a handful of real macrotask hops, enough for the local-
-	// disk writes and the void-marked retry chains to land. Timers NEVER
-	// fire during a settle (the virtual clock owns them).
+	// The ledger's marks ride REAL fs writes (JsonFile's atomic staging), so
+	// a settle must let the queued read → mutate → write chains land before the
+	// clock is stepped again. Timers NEVER fire during a settle (this clock
+	// owns them).
+	//
+	// WHY NOT A HOP COUNT. This used to run a fixed 25 macrotask hops and
+	// assume that covered the disk writes. It did on a developer's local disk
+	// and occasionally did not on a loaded CI runner, where the queued write
+	// resolved after the budget ran out: `advance()` then scanned a timer set
+	// that no longer described the pending work, ended with the send unstarted,
+	// and `sent` was empty. It never reproduced locally because local writes
+	// always beat 25 hops.
+	//
+	// The honest criterion is the WORKER's own state, which the rig hands back
+	// (`idle`): a settle is done when the worker holds no in-flight loop and
+	// no in-flight send, and the timer set has stopped changing. A queued write
+	// resolving late keeps `busy`/`inFlight` set, so the settle keeps waiting
+	// instead of guessing.
 	const settle = async (): Promise<void> => {
-		for (let hop = 0; hop < 25; hop++) {
+		let quietSince: number | undefined;
+		let lastTimers = -1;
+		for (let hop = 0; hop < SETTLE_MAX_HOPS; hop++) {
 			await new Promise((resolve) => setTimeout(resolve, 0));
+			// Quiescent when the worker holds nothing in flight OR the only
+			// thing outstanding is a timer THIS clock owns (a hung send that a
+			// timeout timer will abandon, a parked retry) — and the timer set
+			// stopped changing.
+			const armed = timers.length > 0;
+			const quiet =
+				(idle === undefined || idle() || armed) && timers.length === lastTimers;
+			if (!quiet) {
+				// Still working: restart the grace.
+				lastTimers = timers.length;
+				quietSince = undefined;
+				continue;
+			}
+			quietSince ??= Date.now();
+			if (Date.now() - quietSince >= SETTLE_QUIET_MS) return;
 		}
 	};
+
 	const advance = async (ms: number): Promise<void> => {
 		// Settle first: a kick() right before advance() arms its timers
 		// only after the ledger's queued marks land.
@@ -150,7 +205,14 @@ function virtualClock(): {
 		current = target;
 		await settle();
 	};
-	return { now: () => current, advance, setTimer };
+	return {
+		now: () => current,
+		advance,
+		setTimer,
+		setIdle: (predicate) => {
+			idle = predicate;
+		},
+	};
 }
 
 type SetTimer = ReturnType<typeof virtualClock>["setTimer"];
@@ -186,6 +248,9 @@ async function rig(
 		now: clock.now,
 		...(resolveFiles === undefined ? {} : { resolveFiles }),
 	});
+	// The settle predicate: the worker's own in-flight state, so a settle waits
+	// for real work instead of counting hops.
+	clock.setIdle(() => !worker.active);
 	return {
 		channel,
 		ledger,

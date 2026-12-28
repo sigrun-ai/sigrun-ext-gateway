@@ -82,16 +82,37 @@ export class DeliveryWorker {
 	kick(): void {
 		if (this.stopped || this.busy) return;
 		const loop = this.runLoop();
-		this.inFlight = loop.catch((error: unknown) => {
-			// A loop failure is engine-side (the ledger or the adapter
-			// wrapper): logged loud, never silent — the channel's queue
-			// stays honest (the next kick retries).
-			this.deps.log.error(
-				`delivery: loop failed (channel "${this.channel.id}")`,
-				error,
-			);
-		});
+		const settled = loop
+			.catch((error: unknown) => {
+				// A loop failure is engine-side (the ledger or the adapter
+				// wrapper): logged loud, never silent — the channel's queue
+				// stays honest (the next kick retries).
+				this.deps.log.error(
+					`delivery: loop failed (channel "${this.channel.id}")`,
+					error,
+				);
+			})
+			.finally(() => {
+				// Clear the handle so `active` describes THIS INSTANT: a settled
+				// loop with a pending retry timer is idle, and a caller waiting
+				// on idleness must not hang on a resolved promise.
+				if (this.inFlight === settled) this.inFlight = undefined;
+			});
+		this.inFlight = settled;
 		void loop;
+	}
+
+	/**
+	 * Whether the worker is doing anything right now: a send is in flight or
+	 * the loop is running. A caller that must not race the queue (the engine's
+	 * shutdown wait, and a test driving a virtual clock) waits on this rather
+	 * than guessing how long a send takes.
+	 *
+	 * `false` describes THIS INSTANT only: a pending retry timer with no loop
+	 * running reads idle, which is correct — nothing is executing.
+	 */
+	get active(): boolean {
+		return this.busy || this.inFlight !== undefined;
 	}
 
 	/**
