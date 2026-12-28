@@ -1,7 +1,7 @@
 {
 	"name": "@sigrun/ext-gateway",
-	"version": "0.1.52",
-	"description": "Gateway engine extension for sigrun (pi-durable): chat-transport supervision — channel adapters, inbound pipeline, delivery",
+	"version": "0.1.53",
+	"description": "Gateway engine extension for sigrun (pi-durable): chat-transport supervision \u2014 channel adapters, inbound pipeline, delivery",
 	"type": "module",
 	"engines": {
 		"node": ">=22.19.0"

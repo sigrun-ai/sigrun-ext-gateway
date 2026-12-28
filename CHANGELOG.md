@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.53] - 2026-12-28
+
+### Changed
+
+- **`send_message` waits for the receipt on an event, not a 25 ms poll.**
+
+  The tool re-read the ledger every 25 ms for up to 30 s to learn whether the
+  platform took the message. The delivery worker is the only writer of a
+  terminal state, so the poll could only rediscover what the worker already
+  knew — and a slow confirmation spun the tool, and the run, for the whole
+  bound. The worker now reports every terminal outcome through `onSettled` and
+  the tool is resolved from it, returning the moment the answer exists.
+
+  The ledger read survives in two honest places: a row already terminal when
+  the wait begins, and a caller with no waiter wired (the integration tests).
+
 ## [0.1.52] - 2026-12-26
 
 ### Changed
